@@ -1,0 +1,12 @@
+# Build output
+build/
+
+# IDE / editor files
+.vs/
+.vscode/
+*.user
+*.suo
+
+# OS files
+Thumbs.db
+.DS_Store

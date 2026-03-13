@@ -1,0 +1,249 @@
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba8) writeonly uniform image2D outImage;
+layout(std140, binding = 1) uniform Camera {
+    vec3 camPos;     float _pad0;
+    vec3 camRight;   float _pad1;
+    vec3 camUp;      float _pad2;
+    vec3 camForward; float _pad3;
+    float tanHalfFov;
+    float aspect;
+    int moving;
+    int computeWidth;
+    int computeHeight;
+    int _pad4;
+    int _pad5;
+    int _pad6;
+} cam;
+
+layout(std140, binding = 2) uniform Disk {
+    float disk_r1;
+    float disk_r2;
+    float disk_num;
+    float thickness;
+};
+
+layout(std140, binding = 3) uniform Objects {
+    int numObjects;
+    vec4 objPosRadius[16];
+    vec4 objColor[16];
+    float mass[16];
+};
+
+const float SagA_rs = 1.269e10;
+const float BASE_D_LAMBDA = 1e7;
+const float ESCAPE_R = 1e15;
+
+vec4 objectColor = vec4(0.0);
+vec3 hitCenter = vec3(0.0);
+float hitRadius = 0.0;
+
+struct Ray {
+    float x, y, z, r, theta, phi;
+    float dr, dtheta, dphi;
+    float E, L;
+};
+
+Ray initRay(vec3 pos, vec3 dir) {
+    Ray ray;
+    ray.x = pos.x; ray.y = pos.y; ray.z = pos.z;
+    ray.r = length(pos);
+    ray.theta = acos(pos.z / ray.r);
+    ray.phi = atan(pos.y, pos.x);
+
+    float dx = dir.x, dy = dir.y, dz = dir.z;
+    ray.dr     = sin(ray.theta)*cos(ray.phi)*dx + sin(ray.theta)*sin(ray.phi)*dy + cos(ray.theta)*dz;
+    ray.dtheta = (cos(ray.theta)*cos(ray.phi)*dx + cos(ray.theta)*sin(ray.phi)*dy - sin(ray.theta)*dz) / ray.r;
+    ray.dphi   = (-sin(ray.phi)*dx + cos(ray.phi)*dy) / (ray.r * sin(ray.theta));
+
+    ray.L = ray.r * ray.r * sin(ray.theta) * ray.dphi;
+    float f = 1.0 - SagA_rs / ray.r;
+    float dt_dL = sqrt((ray.dr*ray.dr)/f + ray.r*ray.r*(ray.dtheta*ray.dtheta + sin(ray.theta)*sin(ray.theta)*ray.dphi*ray.dphi));
+    ray.E = f * dt_dL;
+
+    return ray;
+}
+
+bool intercept(Ray ray, float rs) {
+    return ray.r <= rs;
+}
+
+bool interceptObject(Ray ray) {
+    vec3 P = vec3(ray.x, ray.y, ray.z);
+    for (int i = 0; i < numObjects; ++i) {
+        vec3 center = objPosRadius[i].xyz;
+        float radius = objPosRadius[i].w;
+        if (distance(P, center) <= radius) {
+            objectColor = objColor[i];
+            hitCenter = center;
+            hitRadius = radius;
+            return true;
+        }
+    }
+    return false;
+}
+
+void geodesicRHS(Ray ray, out vec3 d1, out vec3 d2) {
+    float r = ray.r, theta = ray.theta;
+    float dr = ray.dr, dtheta = ray.dtheta, dphi = ray.dphi;
+    float f = 1.0 - SagA_rs / r;
+    float dt_dL = ray.E / f;
+
+    d1 = vec3(dr, dtheta, dphi);
+    d2.x = -(SagA_rs / (2.0 * r*r)) * f * dt_dL * dt_dL
+         + (SagA_rs / (2.0 * r*r * f)) * dr * dr
+         + r * (dtheta*dtheta + sin(theta)*sin(theta)*dphi*dphi);
+    d2.y = -2.0*dr*dtheta/r + sin(theta)*cos(theta)*dphi*dphi;
+    d2.z = -2.0*dr*dphi/r - 2.0*cos(theta)/sin(theta) * dtheta * dphi;
+}
+
+// Full RK4 integrator (was Euler before)
+void rk4Step(inout Ray ray, float dL) {
+    float r0 = ray.r, th0 = ray.theta, ph0 = ray.phi;
+    float dr0 = ray.dr, dth0 = ray.dtheta, dph0 = ray.dphi;
+
+    vec3 k1a, k1b;
+    geodesicRHS(ray, k1a, k1b);
+
+    Ray r2 = ray;
+    r2.r = r0 + 0.5*dL*k1a.x;  r2.theta = th0 + 0.5*dL*k1a.y;  r2.phi = ph0 + 0.5*dL*k1a.z;
+    r2.dr = dr0 + 0.5*dL*k1b.x; r2.dtheta = dth0 + 0.5*dL*k1b.y; r2.dphi = dph0 + 0.5*dL*k1b.z;
+    vec3 k2a, k2b;
+    geodesicRHS(r2, k2a, k2b);
+
+    Ray r3 = ray;
+    r3.r = r0 + 0.5*dL*k2a.x;  r3.theta = th0 + 0.5*dL*k2a.y;  r3.phi = ph0 + 0.5*dL*k2a.z;
+    r3.dr = dr0 + 0.5*dL*k2b.x; r3.dtheta = dth0 + 0.5*dL*k2b.y; r3.dphi = dph0 + 0.5*dL*k2b.z;
+    vec3 k3a, k3b;
+    geodesicRHS(r3, k3a, k3b);
+
+    Ray r4 = ray;
+    r4.r = r0 + dL*k3a.x;  r4.theta = th0 + dL*k3a.y;  r4.phi = ph0 + dL*k3a.z;
+    r4.dr = dr0 + dL*k3b.x; r4.dtheta = dth0 + dL*k3b.y; r4.dphi = dph0 + dL*k3b.z;
+    vec3 k4a, k4b;
+    geodesicRHS(r4, k4a, k4b);
+
+    ray.r      = r0  + (dL/6.0)*(k1a.x + 2.0*k2a.x + 2.0*k3a.x + k4a.x);
+    ray.theta  = th0 + (dL/6.0)*(k1a.y + 2.0*k2a.y + 2.0*k3a.y + k4a.y);
+    ray.phi    = ph0 + (dL/6.0)*(k1a.z + 2.0*k2a.z + 2.0*k3a.z + k4a.z);
+    ray.dr     = dr0 + (dL/6.0)*(k1b.x + 2.0*k2b.x + 2.0*k3b.x + k4b.x);
+    ray.dtheta = dth0+ (dL/6.0)*(k1b.y + 2.0*k2b.y + 2.0*k3b.y + k4b.y);
+    ray.dphi   = dph0+ (dL/6.0)*(k1b.z + 2.0*k2b.z + 2.0*k3b.z + k4b.z);
+
+    ray.x = ray.r * sin(ray.theta) * cos(ray.phi);
+    ray.y = ray.r * sin(ray.theta) * sin(ray.phi);
+    ray.z = ray.r * cos(ray.theta);
+}
+
+// Adaptive step: small near BH, large far away
+float adaptiveStepSize(float r) {
+    float ratio = r / SagA_rs;
+    if (ratio < 3.0)       return BASE_D_LAMBDA * 0.1;
+    else if (ratio < 10.0) return BASE_D_LAMBDA * 0.5;
+    else if (ratio < 50.0) return BASE_D_LAMBDA;
+    else                    return BASE_D_LAMBDA * 5.0;
+}
+
+bool crossesEquatorialPlane(vec3 oldPos, vec3 newPos) {
+    bool crossed = (oldPos.y * newPos.y < 0.0);
+    float r = length(vec2(newPos.x, newPos.z));
+    return crossed && (r >= disk_r1 && r <= disk_r2);
+}
+
+// Procedural starfield from ray direction
+vec3 starfield(vec3 dir) {
+    vec3 d = normalize(dir);
+    float h1 = fract(sin(dot(d.xy, vec2(127.1, 311.7))) * 43758.5453);
+    float h2 = fract(sin(dot(d.yz, vec2(269.5, 183.3))) * 43758.5453);
+    float h3 = fract(sin(dot(d.xz, vec2(419.2, 371.9))) * 43758.5453);
+    float star = smoothstep(0.997, 1.0, h1) * smoothstep(0.99, 1.0, h2);
+    vec3 starColor = mix(vec3(0.8, 0.85, 1.0), vec3(1.0, 0.9, 0.7), h3);
+    return starColor * star * 2.0;
+}
+
+float gravitationalRedshift(float r) {
+    return sqrt(max(1.0 - SagA_rs / r, 0.0));
+}
+
+void main() {
+    int WIDTH  = cam.computeWidth;
+    int HEIGHT = cam.computeHeight;
+
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= WIDTH || pix.y >= HEIGHT) return;
+
+    float u = (2.0 * (pix.x + 0.5) / WIDTH - 1.0) * cam.aspect * cam.tanHalfFov;
+    float v = (1.0 - 2.0 * (pix.y + 0.5) / HEIGHT) * cam.tanHalfFov;
+    vec3 dir = normalize(u * cam.camRight - v * cam.camUp + cam.camForward);
+    Ray ray = initRay(cam.camPos, dir);
+
+    vec4 color = vec4(0.0);
+    vec3 prevPos = vec3(ray.x, ray.y, ray.z);
+
+    bool hitBlackHole = false;
+    bool hitDisk      = false;
+    bool hitObject    = false;
+
+    int maxSteps = cam.moving != 0 ? 30000 : 60000;
+
+    for (int i = 0; i < maxSteps; ++i) {
+        if (intercept(ray, SagA_rs)) { hitBlackHole = true; break; }
+
+        float dL = adaptiveStepSize(ray.r);
+        rk4Step(ray, dL);
+
+        vec3 newPos = vec3(ray.x, ray.y, ray.z);
+        if (crossesEquatorialPlane(prevPos, newPos)) { hitDisk = true; break; }
+        if (interceptObject(ray)) { hitObject = true; break; }
+        prevPos = newPos;
+        if (ray.r > ESCAPE_R) break;
+    }
+
+    if (hitDisk) {
+        float hitR = length(vec3(ray.x, ray.y, ray.z));
+        float t = clamp((hitR - disk_r1) / (disk_r2 - disk_r1), 0.0, 1.0);
+
+        // Hot inner edge, cooler outer edge
+        vec3 innerColor = vec3(1.0, 1.0, 0.9);
+        vec3 outerColor = vec3(1.0, 0.3, 0.05);
+        vec3 diskColor = mix(innerColor, outerColor, t);
+
+        // Gravitational redshift
+        diskColor *= gravitationalRedshift(hitR);
+
+        // Doppler beaming from Keplerian orbital velocity
+        vec3 hitPos = vec3(ray.x, ray.y, ray.z);
+        vec3 radialDir = normalize(vec3(hitPos.x, 0.0, hitPos.z));
+        vec3 orbitalVel = normalize(cross(vec3(0.0, 1.0, 0.0), radialDir));
+        float v_orb = sqrt(SagA_rs / (2.0 * hitR));
+        vec3 viewDir = normalize(cam.camPos - hitPos);
+        float doppler = clamp(1.0 + v_orb * dot(orbitalVel, viewDir), 0.3, 2.5);
+        diskColor *= doppler * doppler * doppler;
+
+        // Intensity falloff
+        float intensity = 1.0 / (1.0 + t * t * 4.0);
+        diskColor *= intensity;
+
+        color = vec4(clamp(diskColor, 0.0, 1.0), 1.0);
+
+    } else if (hitBlackHole) {
+        color = vec4(0.0, 0.0, 0.0, 1.0);
+
+    } else if (hitObject) {
+        vec3 P = vec3(ray.x, ray.y, ray.z);
+        vec3 N = normalize(P - hitCenter);
+        vec3 V = normalize(cam.camPos - P);
+        float ambient = 0.1;
+        float diff = max(dot(N, V), 0.0);
+        float intensity = ambient + (1.0 - ambient) * diff;
+        vec3 shaded = objectColor.rgb * intensity;
+        color = vec4(shaded, objectColor.a);
+
+    } else {
+        // Starfield background for visible gravitational lensing
+        color = vec4(starfield(dir), 1.0);
+    }
+
+    imageStore(outImage, pix, color);
+}
